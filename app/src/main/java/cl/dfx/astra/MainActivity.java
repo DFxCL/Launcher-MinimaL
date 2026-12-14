@@ -1,6 +1,14 @@
 package cl.dfx.astra;
 
 import android.app.Activity;
+import java.util.function.IntConsumer;
+import java.util.Map;
+import java.util.HashMap;
+import android.widget.HorizontalScrollView;
+import android.text.TextUtils;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Drawable;
+import android.content.Context;
 import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -41,7 +49,7 @@ import java.util.Locale;
 import java.util.Set;
 
 public class MainActivity extends Activity {
-    private static final int SLOTS = 5;
+    private static final int MIN_SLOTS = 5;
     private static final int PICK_IMAGE = 1;
     private static final int HOME = 0, ALL = 1, SETTINGS = 2;
 
@@ -67,6 +75,15 @@ public class MainActivity extends Activity {
     private static final String[] DIM = {"Sin oscurecer", "Suave", "Medio", "Fuerte"};
     private static final int[] DIM_COLOR = {0x00000000, 0x40000000, 0x80000000, 0xB0000000};
 
+    private static final String[] SLOT_COUNT = {"5", "6", "7", "8", "9", "10"};
+    private static final String[] STYLE = {"Solo nombres", "Lista con iconos", "Cuadrícula clásica",
+            "Solo iconos", "Páginas estilo One UI"};
+    private static final int NAMES = 0, ICON_LIST = 1, GRID = 2, ICONS = 3, PAGES = 4;
+    private static final String[] COLUMNS = {"3", "4", "5"};
+    private static final String[] ICON_SIZE = {"Pequeños", "Medianos", "Grandes"};
+    private static final int[] ICON_DP = {42, 52, 62};
+    private static final String SWIPE_LEFT = "swipeLeft", SWIPE_RIGHT = "swipeRight";
+
     private static class App {
         final String name;
         final ComponentName component;
@@ -74,6 +91,7 @@ public class MainActivity extends Activity {
             this.name = name;
             this.component = component;
         }
+        ResolveInfo info;
         String key() {
             return component.flattenToString();
         }
@@ -85,6 +103,10 @@ public class MainActivity extends Activity {
     private int settingsScroll;
     private ScrollView settingsView;
     private Bitmap image;
+    private Runnable gesture;
+    private ScrollView homeScroll;
+    private boolean atBottom;
+    private final Map<String, Drawable> icons = new HashMap<>();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -92,14 +114,23 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("home", MODE_PRIVATE);
         gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
+            public boolean onDown(MotionEvent event) {
+                atBottom = homeScroll == null || !homeScroll.canScrollVertically(1);
+                return false;
+            }
+
+            @Override
             public boolean onFling(MotionEvent start, MotionEvent end, float vx, float vy) {
                 if (screen != HOME || start == null) return false;
-                float up = start.getY() - end.getY();
-                if (up > dp(80) && up > Math.abs(start.getX() - end.getX())) {
-                    showAll();
-                    return true;
+                float dx = end.getX() - start.getX();
+                float dy = end.getY() - start.getY();
+                if (atBottom && -dy > dp(80) && -dy > Math.abs(dx)) {
+                    gesture = MainActivity.this::showAll;
+                } else if (Math.abs(dx) > dp(80) && Math.abs(dx) > 1.5f * Math.abs(dy)) {
+                    String key = dx < 0 ? SWIPE_LEFT : SWIPE_RIGHT;
+                    gesture = () -> swipe(key);
                 }
-                return false;
+                return gesture != null;
             }
         });
     }
@@ -135,7 +166,27 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
         gestures.onTouchEvent(event);
-        return super.dispatchTouchEvent(event);
+        if (gesture == null) return super.dispatchTouchEvent(event);
+        // Cancela el toque en curso para que el gesto no pulse además una app.
+        MotionEvent cancel = MotionEvent.obtain(event);
+        cancel.setAction(MotionEvent.ACTION_CANCEL);
+        super.dispatchTouchEvent(cancel);
+        cancel.recycle();
+        Runnable action = gesture;
+        gesture = null;
+        action.run();
+        return true;
+    }
+
+    private void swipe(String key) {
+        String saved = prefs.getString(key, "");
+        for (App app : installedApps(true)) {
+            if (app.key().equals(saved)) {
+                open(app);
+                return;
+            }
+        }
+        pickInto(key, this::showHome);
     }
 
     // ---------- Apps ----------
@@ -148,6 +199,7 @@ public class MainActivity extends Activity {
             if (info.activityInfo.packageName.equals(getPackageName())) continue;
             App app = new App(info.loadLabel(getPackageManager()).toString(),
                     new ComponentName(info.activityInfo.packageName, info.activityInfo.name));
+            app.info = info;
             if (includeHidden || !hidden.contains(app.key())) apps.add(app);
         }
         Collator collator = Collator.getInstance();
@@ -180,7 +232,8 @@ public class MainActivity extends Activity {
 
         LinearLayout column = column();
         column.setGravity(Gravity.CENTER_VERTICAL);
-        for (int i = 0; i < SLOTS; i++) {
+        int slots = MIN_SLOTS + get("slots", 0);
+        for (int i = 0; i < slots; i++) {
             final int slot = i;
             String saved = prefs.getString("slot" + slot, "");
             App found = null;
@@ -191,6 +244,8 @@ public class MainActivity extends Activity {
             TextView item = text(app == null ? "Elegir app" : app.name,
                     APP_SP[get("homeSize", 3)], textColor());
             if (app == null) item.setAlpha(0.5f);
+            int space = dp(slots > 7 ? 4 : slots > 5 ? 8 : 12);
+            item.setPadding(dp(32), space, dp(32), space);
             item.setOnClickListener(v -> {
                 if (app == null) pick(slot);
                 else open(app);
@@ -205,6 +260,7 @@ public class MainActivity extends Activity {
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
+        homeScroll = scroll;
         scroll.addView(column);
 
         LinearLayout content = column();
@@ -247,6 +303,10 @@ public class MainActivity extends Activity {
     }
 
     private void pick(int slot) {
+        pickInto("slot" + slot, this::showHome);
+    }
+
+    private void pickInto(String key, Runnable after) {
         List<App> apps = installedApps(false);
         String[] names = new String[apps.size() + 1];
         names[0] = "(Dejar vacío)";
@@ -254,11 +314,18 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Elegir app")
                 .setItems(names, (dialog, which) -> {
-                    String key = which == 0 ? "" : apps.get(which - 1).key();
-                    prefs.edit().putString("slot" + slot, key).apply();
-                    showHome();
+                    prefs.edit().putString(key, which == 0 ? "" : apps.get(which - 1).key()).apply();
+                    after.run();
                 })
                 .show();
+    }
+
+    private String appName(String key) {
+        String saved = prefs.getString(key, "");
+        for (App app : installedApps(true)) {
+            if (app.key().equals(saved)) return app.name;
+        }
+        return "Ninguna";
     }
 
     // ---------- Lista de apps ----------
@@ -266,44 +333,46 @@ public class MainActivity extends Activity {
     private void showAll() {
         screen = ALL;
         List<App> apps = installedApps(false);
-        LinearLayout list = column();
-        int gravity = GRAVITY[get("menuAlign", 0)];
+        int style = get("style", NAMES);
         int size = APP_SP[get("menuSize", 2)];
+        // En las cuadrículas el buscador va centrado; en las listas sigue la alineación elegida.
+        int gravity = style == NAMES || style == ICON_LIST
+                ? GRAVITY[get("menuAlign", 0)] : Gravity.CENTER_HORIZONTAL;
 
         EditText search = new EditText(this);
         search.setHint("Buscar");
         search.setSingleLine(true);
-        search.setTextSize(size);
+        search.setTextSize(style == NAMES || style == ICON_LIST ? size : 18);
         search.setTextColor(textColor());
         search.setHintTextColor((textColor() & 0x00FFFFFF) | 0x80000000);
         search.setTypeface(font());
         search.setGravity(gravity);
-        search.setBackgroundColor(Color.TRANSPARENT);
         search.setImeOptions(EditorInfo.IME_ACTION_GO);
-        search.setPadding(dp(32), dp(24), dp(32), dp(16));
 
+        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(-1, -2);
+        if (style == PAGES) {
+            GradientDrawable pill = new GradientDrawable();
+            pill.setColor((textColor() & 0x00FFFFFF) | 0x26000000);
+            pill.setCornerRadius(dp(28));
+            search.setBackground(pill);
+            search.setPadding(dp(20), dp(12), dp(20), dp(12));
+            searchParams.setMargins(dp(24), dp(16), dp(24), dp(8));
+        } else {
+            search.setBackgroundColor(Color.TRANSPARENT);
+            search.setPadding(dp(32), dp(24), dp(32), dp(16));
+        }
+
+        FrameLayout body = new FrameLayout(this);
         List<App> results = new ArrayList<>();
         Runnable refresh = () -> {
             String query = plain(search.getText().toString().trim());
             results.clear();
-            list.removeAllViews();
             for (App app : apps) {
-                if (!plain(app.name).contains(query)) continue;
-                results.add(app);
-                TextView item = text(app.name, size, textColor());
-                item.setOnClickListener(v -> open(app));
-                item.setOnLongClickListener(v -> {
-                    appMenu(app);
-                    return true;
-                });
-                list.addView(item, aligned(gravity));
+                if (plain(app.name).contains(query)) results.add(app);
             }
-            if (query.isEmpty()) {
-                TextView settings = text("Opciones de Astra", size, textColor());
-                settings.setAlpha(0.5f);
-                settings.setOnClickListener(v -> openSettings());
-                list.addView(settings, aligned(gravity));
-            }
+            body.removeAllViews();
+            if (style == PAGES) showPages(body, results);
+            else showScroll(body, results, style, query.isEmpty());
         };
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
@@ -316,14 +385,183 @@ public class MainActivity extends Activity {
             if (!results.isEmpty() && search.length() > 0) open(results.get(0));
             return true;
         });
-        refresh.run();
 
+        LinearLayout content = column();
+        content.addView(search, searchParams);
+        content.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
+        show(content);
+        // Las páginas necesitan saber el alto disponible antes de dibujarse.
+        if (style == PAGES) {
+            body.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                if (b - t != ob - ot || r - l != or - ol) body.post(refresh);
+            });
+        } else {
+            refresh.run();
+        }
+    }
+
+    private void showScroll(FrameLayout body, List<App> apps, int style, boolean withSettings) {
+        LinearLayout list = column();
+        if (style == NAMES || style == ICON_LIST) {
+            int gravity = GRAVITY[get("menuAlign", 0)];
+            for (App app : apps) {
+                TextView item = text(app.name, APP_SP[get("menuSize", 2)], textColor());
+                if (style == ICON_LIST) {
+                    Drawable icon = icon(app);
+                    int side = dp(ICON_DP[get("iconSize", 1)]);
+                    icon.setBounds(0, 0, side, side);
+                    item.setCompoundDrawablesRelative(icon, null, null, null);
+                    item.setCompoundDrawablePadding(dp(16));
+                    item.setGravity(Gravity.CENTER_VERTICAL);
+                }
+                bind(item, app);
+                list.addView(item, aligned(gravity));
+            }
+        } else {
+            int columns = 3 + get("columns", 1);
+            for (int i = 0; i < apps.size(); i += columns) {
+                list.addView(gridRow(apps, i, columns, style != ICONS),
+                        new LinearLayout.LayoutParams(-1, -2));
+            }
+        }
+        if (withSettings) {
+            list.addView(settingsLink(), aligned(style == NAMES || style == ICON_LIST
+                    ? GRAVITY[get("menuAlign", 0)] : Gravity.CENTER_HORIZONTAL));
+        }
         ScrollView scroll = new ScrollView(this);
         scroll.addView(list);
-        LinearLayout content = column();
-        content.addView(search, new LinearLayout.LayoutParams(-1, -2));
-        content.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        show(content);
+        body.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void showPages(FrameLayout body, List<App> apps) {
+        int width = body.getWidth();
+        int columns = 3 + get("columns", 1);
+        float textHeight = 14 * 1.4f * getResources().getDisplayMetrics().scaledDensity;
+        int cell = dp(ICON_DP[get("iconSize", 1)]) + dp(32) + Math.round(textHeight);
+        int footer = dp(72);
+        int rows = Math.max(1, (body.getHeight() - footer) / cell);
+        int perPage = rows * columns;
+        int pages = Math.max(1, (apps.size() + perPage - 1) / perPage);
+
+        Pager pager = new Pager(this);
+        LinearLayout strip = new LinearLayout(this);
+        for (int page = 0; page < pages; page++) {
+            LinearLayout grid = column();
+            int last = Math.min(apps.size(), (page + 1) * perPage);
+            for (int i = page * perPage; i < last; i += columns) {
+                grid.addView(gridRow(apps.subList(0, last), i, columns, true),
+                        new LinearLayout.LayoutParams(-1, cell));
+            }
+            strip.addView(grid, new LinearLayout.LayoutParams(width, -1));
+        }
+        pager.addView(strip);
+
+        TextView dots = text("", 16, textColor());
+        dots.setGravity(Gravity.CENTER);
+        dots.setPadding(0, 0, 0, 0);
+        final int total = pages;
+        pager.onPage = page -> {
+            StringBuilder marks = new StringBuilder();
+            for (int i = 0; i < total; i++) marks.append(i == page ? "● " : "○ ");
+            dots.setText(total > 1 && total <= 15 ? marks.toString().trim() : (page + 1) + " / " + total);
+        };
+        pager.onPage.accept(0);
+
+        TextView settings = settingsLink();
+        settings.setTextSize(14);
+        settings.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        LinearLayout box = column();
+        box.addView(pager, new LinearLayout.LayoutParams(-1, 0, 1));
+        box.addView(dots, new LinearLayout.LayoutParams(-1, -2));
+        box.addView(settings, aligned(Gravity.CENTER_HORIZONTAL));
+        body.addView(box, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private LinearLayout gridRow(List<App> apps, int from, int columns, boolean labels) {
+        LinearLayout row = new LinearLayout(this);
+        for (int i = from; i < from + columns; i++) {
+            LinearLayout cell = column();
+            cell.setGravity(Gravity.CENTER_HORIZONTAL);
+            cell.setPadding(dp(4), dp(12), dp(4), dp(12));
+            if (i < apps.size()) {
+                App app = apps.get(i);
+                ImageView picture = new ImageView(this);
+                picture.setImageDrawable(icon(app));
+                picture.setContentDescription(app.name);
+                int side = dp(ICON_DP[get("iconSize", 1)]);
+                cell.addView(picture, new LinearLayout.LayoutParams(side, side));
+                if (labels) {
+                    TextView name = text(app.name, 13, textColor());
+                    name.setPadding(0, dp(6), 0, 0);
+                    name.setGravity(Gravity.CENTER);
+                    name.setSingleLine(true);
+                    name.setEllipsize(TextUtils.TruncateAt.END);
+                    cell.addView(name, new LinearLayout.LayoutParams(-1, -2));
+                }
+                bind(cell, app);
+            }
+            row.addView(cell, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        return row;
+    }
+
+    private void bind(View view, App app) {
+        view.setOnClickListener(v -> open(app));
+        view.setOnLongClickListener(v -> {
+            appMenu(app);
+            return true;
+        });
+    }
+
+    private Drawable icon(App app) {
+        Drawable icon = icons.get(app.key());
+        if (icon == null) {
+            icon = app.info.loadIcon(getPackageManager());
+            icons.put(app.key(), icon);
+        }
+        // Copia propia: cada vista fija sus medidas sin afectar a las demás.
+        Drawable.ConstantState state = icon.getConstantState();
+        return state == null ? icon : state.newDrawable(getResources());
+    }
+
+    private TextView settingsLink() {
+        TextView settings = text("Opciones de Astra", 18, textColor());
+        settings.setAlpha(0.5f);
+        settings.setOnClickListener(v -> openSettings());
+        return settings;
+    }
+
+    // Desplazamiento horizontal que se detiene en páginas completas.
+    private class Pager extends HorizontalScrollView {
+        IntConsumer onPage;
+        private int page;
+        private float downX;
+
+        Pager(Context context) {
+            super(context);
+            setHorizontalScrollBarEnabled(false);
+            setOverScrollMode(OVER_SCROLL_NEVER);
+        }
+
+        @Override
+        public void fling(int velocity) {}
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) downX = event.getRawX();
+            boolean handled = super.dispatchTouchEvent(event);
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                float moved = event.getRawX() - downX;
+                int count = ((LinearLayout) getChildAt(0)).getChildCount();
+                if (moved < -dp(40)) page = Math.min(count - 1, page + 1);
+                else if (moved > dp(40)) page = Math.max(0, page - 1);
+                post(() -> smoothScrollTo(page * getWidth(), 0));
+                onPage.accept(page);
+            }
+            return handled;
+        }
     }
 
     private void appMenu(App app) {
@@ -367,10 +605,20 @@ public class MainActivity extends Activity {
         option(list, "Tamaño de la fecha", "dateSize", SIZE, 2);
 
         header(list, "Inicio");
+        option(list, "Cantidad de apps", "slots", SLOT_COUNT, 0);
         option(list, "Alineación", "homeAlign", ALIGN, 0);
         option(list, "Tamaño de letra", "homeSize", SIZE, 3);
 
+        header(list, "Gestos en el inicio");
+        row(list, "Deslizar desde la derecha al centro", appName(SWIPE_LEFT),
+                () -> pickInto(SWIPE_LEFT, this::showSettings));
+        row(list, "Deslizar desde la izquierda al centro", appName(SWIPE_RIGHT),
+                () -> pickInto(SWIPE_RIGHT, this::showSettings));
+
         header(list, "Lista de apps");
+        option(list, "Estilo", "style", STYLE, NAMES);
+        option(list, "Columnas (cuadrículas)", "columns", COLUMNS, 1);
+        option(list, "Tamaño de iconos", "iconSize", ICON_SIZE, 1);
         option(list, "Alineación", "menuAlign", ALIGN, 0);
         option(list, "Tamaño de letra", "menuSize", SIZE, 2);
         row(list, "Apps ocultas", hiddenApps().size() + " ocultas", this::chooseHidden);

@@ -6,7 +6,7 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
-    <application android:label="Astra" android:theme="@style/Astra">
+    <application android:label="Astra" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:theme="@style/Astra">
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTask" android:windowSoftInputMode="adjustResize|stateHidden" android:stateNotNeeded="true">
             <intent-filter>

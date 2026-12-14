@@ -10,6 +10,8 @@ Descarga: https://github.com/DFxCL/Launcher-MinimaL/releases/latest/download/app
 - Mantén presionado un espacio vacío del inicio para abrir las opciones.
 - En la lista, mantén presionada una app para ocultarla.
 
+- En las opciones puedes asignar apps a los gestos laterales, elegir de 5 a 10 apps y el estilo de la lista.
+
 ## Nota
 app/astra.jks es la firma de la app y está a la vista en este repositorio.
 Instala solo APK descargados desde las Releases de este repositorio.
