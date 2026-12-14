@@ -1,2 +1,2 @@
-# Launcher-MinimaL
+# Launcher-Astra by DFx
 Lanzador android
