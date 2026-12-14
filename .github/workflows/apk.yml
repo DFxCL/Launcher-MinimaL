@@ -1,5 +1,7 @@
 name: APK
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,3 +16,7 @@ jobs:
         with:
           name: launcher-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Publicar APK para descarga directa
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "Versión ${{ github.run_number }}" --notes "APK del launcher" --latest
