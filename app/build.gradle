@@ -1,12 +1,20 @@
 plugins { id 'com.android.application' }
 android {
-    namespace 'cl.minimo.launcher'
+    namespace 'cl.dfx.astra'
     compileSdk 35
     defaultConfig {
-        applicationId 'cl.minimo.launcher'
-        minSdk 26
+        applicationId 'cl.dfx.astra'
+        minSdk 28
         targetSdk 35
-        versionCode 1
-        versionName '1.0'
+        versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
+        versionName '2.0'
+    }
+    signingConfigs {
+        debug {
+            storeFile file('astra.jks')
+            storePassword 'android'
+            keyAlias 'astra'
+            keyPassword 'android'
+        }
     }
 }
