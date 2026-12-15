@@ -1,6 +1,16 @@
 package cl.dfx.astra;
 
 import android.app.Activity;
+import java.util.UUID;
+import java.security.NoSuchAlgorithmException;
+import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
+import android.util.Base64;
+import android.text.InputType;
+import android.text.InputFilter;
+import android.os.CancellationSignal;
+import android.hardware.biometrics.BiometricPrompt;
+import android.hardware.biometrics.BiometricManager;
 import java.util.HashMap;
 import android.view.animation.OvershootInterpolator;
 import android.view.ViewGroup;
@@ -113,12 +123,13 @@ public class MainActivity extends Activity {
     private static final int[] ICON_DP = {42, 52, 62};
     private static final String SWIPE_LEFT = "swipeLeft", SWIPE_RIGHT = "swipeRight";
 
+    private static final String[] UNLOCK = {"Huella o rostro (o PIN)", "Solo PIN"};
     private static final String[] ORDER = {"Alfabético", "Personalizado (arrastrar)"};
     private static final String[] BAR = {"Visible", "Oculta"};
     private static final String[] PAGE_TITLE = {"Opciones", "Hora y fecha", "Inicio", "Gestos",
-            "Lista de apps", "Apariencia"};
+            "Lista de apps", "Apariencia", "Seguridad"};
     private static final int[] COLORS = {0xFF5B5F73, 0xFF3D6FE0, 0xFF2E9E6B, 0xFFD9822B,
-            0xFF7B5CD6, 0xFFD4527A};
+            0xFF7B5CD6, 0xFFD4527A, 0xFFC0453F};
 
     private static class Folder {
         String name;
@@ -367,6 +378,14 @@ public class MainActivity extends Activity {
     }
 
     private void open(App app, Bundle animation) {
+        if (lockedApps().contains(app.key()) && hasPin()) {
+            authenticate(app.name, () -> launch(app, animation));
+        } else {
+            launch(app, animation);
+        }
+    }
+
+    private void launch(App app, Bundle animation) {
         Intent intent = new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(app.component)
@@ -555,7 +574,7 @@ public class MainActivity extends Activity {
             body.removeAllViews();
             listScroll = null;
             if (style == PAGES) showPages(body, results);
-            else showScroll(body, results, style, query.isEmpty());
+            else showScroll(body, results, style);
         };
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
@@ -574,18 +593,8 @@ public class MainActivity extends Activity {
         content.addView(search, searchParams);
         body.setOnDragListener(dragListener(cells, body, null));
 
-        // Franja inferior: deslizar hacia arriba (o tocar) para volver al inicio.
-        FrameLayout strip = new FrameLayout(this);
-        View pill = new View(this);
-        GradientDrawable line = new GradientDrawable();
-        line.setColor((textColor() & 0x00FFFFFF) | 0x66000000);
-        line.setCornerRadius(dp(3));
-        pill.setBackground(line);
-        strip.addView(pill, new FrameLayout.LayoutParams(dp(48), dp(5), Gravity.CENTER));
-        strip.setContentDescription("Volver al inicio");
-        strip.setOnClickListener(v -> showHome());
-        content.addView(strip, new LinearLayout.LayoutParams(-1, dp(36)));
-        handle = strip;
+        // Deslizar hacia arriba desde el buscador vuelve al inicio.
+        handle = search;
         show(content);
         // Las páginas necesitan saber el alto disponible antes de dibujarse.
         if (style == PAGES) {
@@ -597,7 +606,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showScroll(FrameLayout body, List<App> apps, int style, boolean withSettings) {
+    private void showScroll(FrameLayout body, List<App> apps, int style) {
         LinearLayout list = column();
         if (style == NAMES || style == ICON_LIST) {
             int gravity = GRAVITY[get("menuAlign", 0)];
@@ -622,11 +631,11 @@ public class MainActivity extends Activity {
                         new LinearLayout.LayoutParams(-1, -2));
             }
         }
-        if (withSettings) {
-            list.addView(settingsLink(), aligned(style == NAMES || style == ICON_LIST
-                    ? GRAVITY[get("menuAlign", 0)] : Gravity.CENTER_HORIZONTAL));
-        }
         ScrollView scroll = new ScrollView(this);
+        // Si son pocas quedan al centro; si son muchas, con aire arriba.
+        list.setGravity(Gravity.CENTER_VERTICAL);
+        list.setPadding(0, dp(32), 0, dp(16));
+        scroll.setFillViewport(true);
         scroll.addView(list);
         listScroll = scroll;
         final int y = savedScroll;
@@ -640,8 +649,10 @@ public class MainActivity extends Activity {
         int columns = 3 + get("columns", 1);
         float textHeight = 14 * 1.4f * getResources().getDisplayMetrics().scaledDensity;
         int cell = dp(ICON_DP[get("iconSize", 1)]) + dp(32) + Math.round(textHeight);
-        int footer = dp(72);
-        int rows = Math.max(1, (body.getHeight() - footer) / cell);
+        int available = body.getHeight() - dp(40); // espacio para los puntos
+        int rows = Math.max(1, available / cell);
+        // Las filas se reparten por todo el alto.
+        int rowHeight = Math.max(cell, available / rows);
         int perPage = rows * columns;
         int pages = Math.max(1, (apps.size() + perPage - 1) / perPage);
 
@@ -649,10 +660,11 @@ public class MainActivity extends Activity {
         LinearLayout strip = new LinearLayout(this);
         for (int page = 0; page < pages; page++) {
             LinearLayout grid = column();
+            grid.setGravity(Gravity.CENTER_VERTICAL);
             int last = Math.min(apps.size(), (page + 1) * perPage);
             for (int i = page * perPage; i < last; i += columns) {
                 grid.addView(gridRow(apps.subList(0, last), i, columns, true),
-                        new LinearLayout.LayoutParams(-1, cell));
+                        new LinearLayout.LayoutParams(-1, rowHeight));
             }
             strip.addView(grid, new LinearLayout.LayoutParams(width, -1));
         }
@@ -671,14 +683,9 @@ public class MainActivity extends Activity {
         pager.onPage.accept(pager.page);
         pager.post(() -> pager.scrollTo(pager.page * width, 0));
 
-        TextView settings = settingsLink();
-        settings.setTextSize(14);
-        settings.setPadding(dp(16), dp(8), dp(16), dp(8));
-
         LinearLayout box = column();
         box.addView(pager, new LinearLayout.LayoutParams(-1, 0, 1));
         box.addView(dots, new LinearLayout.LayoutParams(-1, -2));
-        box.addView(settings, aligned(Gravity.CENTER_HORIZONTAL));
         body.addView(box, new FrameLayout.LayoutParams(-1, -1));
     }
 
@@ -686,7 +693,7 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         for (int i = from; i < from + columns; i++) {
             LinearLayout cell = column();
-            cell.setGravity(Gravity.CENTER_HORIZONTAL);
+            cell.setGravity(Gravity.CENTER);
             cell.setPadding(dp(4), dp(12), dp(4), dp(12));
             if (i < apps.size()) {
                 App app = apps.get(i);
@@ -705,7 +712,7 @@ public class MainActivity extends Activity {
                 }
                 bind(cell, app);
             }
-            row.addView(cell, new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(cell, new LinearLayout.LayoutParams(0, -1, 1));
         }
         return row;
     }
@@ -733,13 +740,6 @@ public class MainActivity extends Activity {
         // Copia propia: cada vista fija sus medidas sin afectar a las demás.
         Drawable.ConstantState state = icon.getConstantState();
         return state == null ? icon : state.newDrawable(getResources());
-    }
-
-    private TextView settingsLink() {
-        TextView settings = text("Opciones de Astra", 18, textColor());
-        settings.setAlpha(0.5f);
-        settings.setOnClickListener(v -> openSettings());
-        return settings;
     }
 
     // Desplazamiento horizontal que se detiene en páginas completas.
@@ -797,9 +797,15 @@ public class MainActivity extends Activity {
     }
 
     private void appMenu(App app) {
+        boolean locked = lockedApps().contains(app.key());
         new AlertDialog.Builder(this)
                 .setTitle(app.name)
-                .setItems(new String[]{"Agregar a carpeta", "Ocultar app"}, (dialog, which) -> {
+                .setItems(new String[]{"Agregar a carpeta", "Ocultar app",
+                        locked ? "Quitar bloqueo" : "Bloquear app"}, (dialog, which) -> {
+                    if (which == 2) {
+                        toggleLock(app);
+                        return;
+                    }
                     if (which == 0) {
                         chooseFolder(app);
                         return;
@@ -815,6 +821,164 @@ public class MainActivity extends Activity {
     private void refreshDrawer() {
         savedScroll = listScroll == null ? 0 : listScroll.getScrollY();
         showAll();
+    }
+
+    // ---------- Bloqueo con PIN o huella ----------
+
+    private Set<String> lockedApps() {
+        return new HashSet<>(prefs.getStringSet("locked", new HashSet<>()));
+    }
+
+    private boolean hasPin() {
+        return prefs.contains("pinHash");
+    }
+
+    private void toggleLock(App app) {
+        Set<String> locked = lockedApps();
+        if (locked.contains(app.key())) {
+            authenticate("Quitar bloqueo", () -> {
+                locked.remove(app.key());
+                prefs.edit().putStringSet("locked", locked).apply();
+                Toast.makeText(this, app.name + " desbloqueada", Toast.LENGTH_SHORT).show();
+            });
+            return;
+        }
+        Runnable lock = () -> {
+            locked.add(app.key());
+            prefs.edit().putStringSet("locked", locked).apply();
+            Toast.makeText(this, app.name + " bloqueada en Astra", Toast.LENGTH_SHORT).show();
+        };
+        if (hasPin()) lock.run();
+        else createPin(lock);
+    }
+
+    private void authenticate(String title, Runnable success) {
+        if (get("unlock", 0) == 1) {
+            checkPin(title, success);
+            return;
+        }
+        try {
+            BiometricPrompt.Builder builder = new BiometricPrompt.Builder(this)
+                    .setTitle(title)
+                    .setNegativeButton("Usar PIN", getMainExecutor(),
+                            (dialog, which) -> checkPin(title, success));
+            if (Build.VERSION.SDK_INT >= 30) {
+                builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK);
+            }
+            builder.build().authenticate(new CancellationSignal(), getMainExecutor(),
+                    new BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                            success.run();
+                        }
+
+                        @Override
+                        public void onAuthenticationError(int code, CharSequence message) {
+                            // Si se cancela no se hace nada; ante cualquier otro problema, se pide el PIN.
+                            if (code != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED
+                                    && code != BiometricPrompt.BIOMETRIC_ERROR_CANCELED) {
+                                checkPin(title, success);
+                            }
+                        }
+                    });
+        } catch (RuntimeException e) {
+            checkPin(title, success);
+        }
+    }
+
+    private void checkPin(String title, Runnable success) {
+        long wait = prefs.getLong("waitUntil", 0) - System.currentTimeMillis();
+        if (wait > 0 && wait <= 30000) {
+            Toast.makeText(this, "Demasiados intentos. Espera " + (wait / 1000 + 1) + " s",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        askPin(title, pin -> {
+            if (hash(pin).equals(prefs.getString("pinHash", ""))) {
+                prefs.edit().remove("failures").apply();
+                success.run();
+                return;
+            }
+            int failures = get("failures", 0) + 1;
+            SharedPreferences.Editor edit = prefs.edit().putInt("failures", failures % 5);
+            if (failures >= 5) edit.putLong("waitUntil", System.currentTimeMillis() + 30000);
+            edit.apply();
+            Toast.makeText(this, "PIN incorrecto", Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private void createPin(Runnable done) {
+        askPin("Crea un PIN de 4 dígitos", first -> askPin("Repite el PIN", second -> {
+            if (!first.equals(second)) {
+                Toast.makeText(this, "Los PIN no coinciden", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            prefs.edit().putString("salt", UUID.randomUUID().toString()).apply();
+            prefs.edit().putString("pinHash", hash(second)).apply();
+            done.run();
+        }));
+    }
+
+    private void askPin(String title, Consumer<String> done) {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4)});
+        input.setGravity(Gravity.CENTER);
+        input.setTextSize(28);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(input)
+                .setNegativeButton("Cancelar", null)
+                .create();
+        input.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable text) {
+                if (text.length() != 4) return;
+                String pin = text.toString();
+                dialog.dismiss();
+                done.accept(pin);
+            }
+        });
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        dialog.show();
+        input.requestFocus();
+    }
+
+    private String hash(String pin) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] bytes = digest.digest((prefs.getString("salt", "") + pin)
+                    .getBytes(StandardCharsets.UTF_8));
+            return Base64.encodeToString(bytes, Base64.NO_WRAP);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private void chooseLocked() {
+        List<App> apps = installedApps(true);
+        Set<String> locked = lockedApps();
+        String[] names = new String[apps.size()];
+        boolean[] checked = new boolean[apps.size()];
+        for (int i = 0; i < names.length; i++) {
+            names[i] = apps.get(i).name;
+            checked[i] = locked.contains(apps.get(i).key());
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Marca las apps a bloquear")
+                .setMultiChoiceItems(names, checked, (dialog, which, value) -> checked[which] = value)
+                .setPositiveButton("Guardar", (dialog, which) -> {
+                    Set<String> result = new HashSet<>();
+                    for (int i = 0; i < checked.length; i++) {
+                        if (checked[i]) result.add(apps.get(i).key());
+                    }
+                    prefs.edit().putStringSet("locked", result).apply();
+                    showSettings();
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
     }
 
     // ---------- Arrastrar y ordenar ----------
@@ -1256,8 +1420,12 @@ public class MainActivity extends Activity {
     private void removeMenu(App app, String folder) {
         new AlertDialog.Builder(this)
                 .setTitle(app.name)
-                .setItems(new String[]{"Quitar de " + folder},
-                        (menu, which) -> moveToFolder(app, null))
+                .setItems(new String[]{"Quitar de " + folder,
+                        lockedApps().contains(app.key()) ? "Quitar bloqueo" : "Bloquear app"},
+                        (menu, which) -> {
+                            if (which == 0) moveToFolder(app, null);
+                            else toggleLock(app);
+                        })
                 .show();
     }
 
@@ -1339,6 +1507,10 @@ public class MainActivity extends Activity {
             category(list, 3, R.drawable.ic_gesture, "Apps al deslizar hacia los lados");
             category(list, 4, R.drawable.ic_apps, "Estilo, columnas y apps ocultas");
             category(list, 5, R.drawable.ic_palette, "Letra, colores y fondo");
+            card(list, R.drawable.ic_lock, COLORS[6], PAGE_TITLE[6], "Bloquear apps con PIN o huella", () -> {
+                if (hasPin()) authenticate("Seguridad", () -> openPage(6));
+                else openPage(6);
+            });
             card(list, R.drawable.ic_star, COLORS[0], "Créditos", "Astra · DFx & Claude", null);
         } else if (page == 1) {
             option(list, R.drawable.ic_clock, "Mostrar", "clock", CLOCK, 3);
@@ -1362,6 +1534,17 @@ public class MainActivity extends Activity {
             option(list, R.drawable.ic_align, "Alineación", "menuAlign", ALIGN, 0);
             option(list, R.drawable.ic_size, "Tamaño de letra", "menuSize", SIZE, 2);
             row(list, R.drawable.ic_eye, "Apps ocultas", hiddenApps().size() + " ocultas", this::chooseHidden);
+        } else if (page == 6) {
+            row(list, R.drawable.ic_lock, "PIN de 4 dígitos", hasPin() ? "Cambiar PIN" : "Crear PIN",
+                    () -> createPin(this::showSettings));
+            option(list, R.drawable.ic_eye, "Desbloquear con", "unlock", UNLOCK, 0);
+            row(list, R.drawable.ic_apps, "Apps bloqueadas", lockedApps().size() + " bloqueadas", () -> {
+                if (hasPin()) chooseLocked();
+                else createPin(this::chooseLocked);
+            });
+            TextView notice = text("El bloqueo solo actúa al abrir apps desde Astra. No protege "
+                    + "desde notificaciones, apps recientes u otro launcher.", 13, 0xFF9AA0B4);
+            list.addView(notice);
         } else {
             option(list, R.drawable.ic_font, "Tipo de letra", "font", FONT, 0);
             option(list, R.drawable.ic_color, "Color de letra", "textColor", TEXT_COLOR, 0);

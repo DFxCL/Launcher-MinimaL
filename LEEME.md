@@ -15,7 +15,8 @@ Descarga: https://github.com/DFxCL/Launcher-MinimaL/releases/latest/download/app
 - En el inicio, desliza hacia abajo para ver las notificaciones.
 
 - En la lista, mantén presionada una app para agregarla a una carpeta.
-- En la lista, desliza hacia arriba desde la franja inferior para volver al inicio.
+- En la lista, desliza hacia arriba desde el buscador para volver al inicio.
+- Mantén presionada una app para bloquearla con PIN o huella (solo al abrirla desde Astra).
 
 - Mantén presionada una app y arrástrala para ordenar; suéltala sobre una carpeta para guardarla.
 
