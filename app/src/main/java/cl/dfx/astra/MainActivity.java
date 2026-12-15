@@ -1,12 +1,12 @@
 package cl.dfx.astra;
 
 import android.app.Activity;
+import android.graphics.drawable.LayerDrawable;
 import android.app.Dialog;
 import java.util.LinkedHashMap;
 import android.provider.Settings;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.ColorDrawable;
-import android.graphics.RadialGradient;
 import android.content.pm.ApplicationInfo;
 import java.util.UUID;
 import java.security.NoSuchAlgorithmException;
@@ -219,7 +219,9 @@ public class MainActivity extends Activity {
                 float dy = end.getY() - start.getY();
                 if (screen == ALL) {
                     // Desde la franja inferior siempre; desde otro punto, solo al final de la lista.
-                    if ((atBottom || startsOnHandle(start)) && -dy > dp(80) && -dy > Math.abs(dx)) {
+                    boolean up = (atBottom || startsOnHandle(start)) && -dy > dp(80);
+                    boolean down = atTop && dy > dp(80);
+                    if ((up || down) && Math.abs(dy) > Math.abs(dx)) {
                         gesture = MainActivity.this::showHome;
                     }
                     return gesture != null;
@@ -674,7 +676,6 @@ public class MainActivity extends Activity {
         LinearLayout strip = new LinearLayout(this);
         for (int page = 0; page < pages; page++) {
             LinearLayout grid = column();
-            grid.setGravity(Gravity.CENTER_VERTICAL);
             grid.setPadding(dp(12), dp(4), dp(12), 0);
             int last = Math.min(apps.size(), (page + 1) * perPage);
             for (int i = page * perPage; i < last; i += columns) {
@@ -755,31 +756,6 @@ public class MainActivity extends Activity {
         // Copia propia: cada vista fija sus medidas sin afectar a las demás.
         Drawable.ConstantState state = icon.getConstantState();
         return state == null ? icon : state.newDrawable(getResources());
-    }
-
-    // Fondo con manchas de color, para que se note la transparencia del vidrio.
-    private static class Nebula extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        // x, y (fracción del ancho y alto), radio (fracción del ancho), color
-        private static final float[][] SPOTS = {{0.1f, 0.12f, 0.9f}, {0.95f, 0.4f, 0.85f},
-                {0.15f, 0.75f, 0.95f}, {0.9f, 0.95f, 0.7f}};
-        private static final int[] TONES = {0xB07B5CD6, 0x903D6FE0, 0x70D4527A, 0x602E9E9E};
-
-        Nebula(Context context) {
-            super(context);
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            canvas.drawColor(0xFF0A0B16);
-            for (int i = 0; i < SPOTS.length; i++) {
-                float x = SPOTS[i][0] * getWidth(), y = SPOTS[i][1] * getHeight();
-                float radius = SPOTS[i][2] * getWidth();
-                paint.setShader(new RadialGradient(x, y, radius, TONES[i],
-                        TONES[i] & 0x00FFFFFF, Shader.TileMode.CLAMP));
-                canvas.drawCircle(x, y, radius, paint);
-            }
-        }
     }
 
     // Desplazamiento horizontal que se detiene en páginas completas.
@@ -887,6 +863,21 @@ public class MainActivity extends Activity {
         shape.setCornerRadius(dp(radius));
         shape.setStroke(Math.max(1, dp(1)), 0x55FFFFFF);
         return shape;
+    }
+
+    // Gota de vidrio: color translúcido, reflejo arriba y borde claro.
+    private Drawable glassIcon(int color) {
+        int rgb = color & 0x00FFFFFF;
+        GradientDrawable base = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{rgb | 0xCC000000, rgb | 0x40000000, rgb | 0x99000000});
+        base.setCornerRadius(dp(17));
+        base.setStroke(Math.max(1, dp(1)), 0x80FFFFFF);
+        GradientDrawable shine = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x80FFFFFF, 0x00FFFFFF});
+        shine.setCornerRadius(dp(13));
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{base, shine});
+        layers.setLayerInset(1, dp(4), dp(2), dp(4), dp(26));
+        return layers;
     }
 
     private void updateBlur() {
@@ -1699,7 +1690,7 @@ public class MainActivity extends Activity {
         scroll.addView(list);
         settingsView = scroll;
         FrameLayout root = new FrameLayout(this);
-        root.addView(new Nebula(this), new FrameLayout.LayoutParams(-1, -1));
+        root.setBackgroundColor(Color.BLACK);
         root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         folderOverlay = null;
         screenRoot = root;
@@ -1748,11 +1739,8 @@ public class MainActivity extends Activity {
         ImageView picture = new ImageView(this);
         picture.setImageResource(icon);
         picture.setPadding(dp(10), dp(10), dp(10), dp(10));
-        GradientDrawable circle = new GradientDrawable();
-        circle.setShape(GradientDrawable.OVAL);
-        circle.setColor(color);
-        picture.setBackground(circle);
-        card.addView(picture, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        picture.setBackground(glassIcon(color));
+        card.addView(picture, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         LinearLayout texts = column();
         texts.setPadding(dp(14), 0, dp(8), 0);
