@@ -1,6 +1,11 @@
 package cl.dfx.astra;
 
 import android.app.Activity;
+import org.xmlpull.v1.XmlPullParserException;
+import org.xmlpull.v1.XmlPullParser;
+import java.io.InputStream;
+import android.util.Xml;
+import android.content.res.Resources;
 import android.graphics.drawable.LayerDrawable;
 import android.app.Dialog;
 import java.util.LinkedHashMap;
@@ -135,8 +140,6 @@ public class MainActivity extends Activity {
     private static final String[] BAR = {"Visible", "Oculta"};
     private static final String[] PAGE_TITLE = {"Opciones", "Hora y fecha", "Inicio", "Gestos",
             "Lista de apps", "Apariencia", "Seguridad"};
-    private static final int[] COLORS = {0xFF5B5F73, 0xFF3D6FE0, 0xFF2E9E6B, 0xFFD9822B,
-            0xFF7B5CD6, 0xFFD4527A, 0xFFC0453F};
 
     private static class Folder {
         String name;
@@ -182,7 +185,10 @@ public class MainActivity extends Activity {
     private ScrollView homeScroll;
     private boolean atBottom;
     private boolean atTop;
-    private final Map<String, Drawable> icons = new ConcurrentHashMap<>();
+    private volatile Map<String, Drawable> icons = new ConcurrentHashMap<>();
+    private Map<String, String> packMap; // componente -> nombre del dibujo en el paquete
+    private Resources packResources;
+    private String packName;
     private List<App> cache;
     private LauncherApps.Callback packages;
     private int drawn = HOME;
@@ -274,7 +280,7 @@ public class MainActivity extends Activity {
 
     private void reloadApps() {
         cache = null;
-        icons.clear();
+        resetIcons();
         if (screen == HOME) showHome();
     }
 
@@ -365,12 +371,114 @@ public class MainActivity extends Activity {
 
     // Carga los iconos en segundo plano para que la lista abra sin tirones.
     private void preloadIcons(List<App> apps) {
-        PackageManager manager = getPackageManager();
+        Map<String, Drawable> target = icons;
         new Thread(() -> {
             for (App app : apps) {
-                if (!icons.containsKey(app.key())) icons.put(app.key(), app.info.loadIcon(manager));
+                if (!target.containsKey(app.key())) target.put(app.key(), loadIcon(app));
             }
         }).start();
+    }
+
+    // ---------- Paquetes de iconos ----------
+
+    private void resetIcons() {
+        synchronized (this) {
+            packMap = null;
+            packResources = null;
+        }
+        icons = new ConcurrentHashMap<>();
+    }
+
+    // Icono del paquete elegido; si no trae uno para la app, el original.
+    private Drawable loadIcon(App app) {
+        Drawable themed = null;
+        synchronized (this) {
+            if (packMap == null) readPack();
+            String drawable = packMap.get(app.component.toString());
+            if (drawable != null && packResources != null) {
+                int id = packResources.getIdentifier(drawable, "drawable", packName);
+                if (id == 0) id = packResources.getIdentifier(drawable, "mipmap", packName);
+                if (id != 0) {
+                    try {
+                        themed = packResources.getDrawable(id, null);
+                    } catch (Resources.NotFoundException e) {
+                        themed = null;
+                    }
+                }
+            }
+        }
+        return themed != null ? themed : app.info.loadIcon(getPackageManager());
+    }
+
+    // Lee appfilter.xml, el formato habitual de los paquetes de iconos de Android.
+    private void readPack() {
+        packMap = new HashMap<>();
+        packName = prefs.getString("iconPack", "");
+        if (packName.isEmpty()) return;
+        try {
+            packResources = getPackageManager().getResourcesForApplication(packName);
+            int id = packResources.getIdentifier("appfilter", "xml", packName);
+            if (id != 0) {
+                parseFilter(packResources.getXml(id));
+            } else {
+                try (InputStream in = packResources.getAssets().open("appfilter.xml")) {
+                    XmlPullParser parser = Xml.newPullParser();
+                    parser.setInput(in, null);
+                    parseFilter(parser);
+                }
+            }
+        } catch (PackageManager.NameNotFoundException | IOException | XmlPullParserException e) {
+            packMap.clear();
+        }
+    }
+
+    private void parseFilter(XmlPullParser parser) throws IOException, XmlPullParserException {
+        int event;
+        while ((event = parser.next()) != XmlPullParser.END_DOCUMENT) {
+            if (event != XmlPullParser.START_TAG || !"item".equals(parser.getName())) continue;
+            String component = parser.getAttributeValue(null, "component");
+            String drawable = parser.getAttributeValue(null, "drawable");
+            if (component != null && drawable != null) packMap.put(component, drawable);
+        }
+    }
+
+    private Map<String, String> installedPacks() {
+        List<Intent> queries = new ArrayList<>();
+        queries.add(new Intent("org.adw.launcher.THEMES"));
+        queries.add(new Intent("com.gau.go.launcherex.theme"));
+        queries.add(new Intent(Intent.ACTION_MAIN).addCategory("com.novalauncher.THEME"));
+        Map<String, String> packs = new LinkedHashMap<>();
+        for (Intent query : queries) {
+            for (ResolveInfo info : getPackageManager().queryIntentActivities(query, 0)) {
+                packs.put(info.activityInfo.packageName,
+                        info.activityInfo.applicationInfo.loadLabel(getPackageManager()).toString());
+            }
+        }
+        return packs;
+    }
+
+    private String packLabel() {
+        String label = installedPacks().get(prefs.getString("iconPack", ""));
+        return label == null ? "Iconos originales" : label;
+    }
+
+    private void chooseIconPack() {
+        Map<String, String> packs = installedPacks();
+        List<String> ids = new ArrayList<>(packs.keySet());
+        String[] names = new String[ids.size() + 1];
+        names[0] = "Iconos originales";
+        for (int i = 0; i < ids.size(); i++) names[i + 1] = packs.get(ids.get(i));
+        int current = ids.indexOf(prefs.getString("iconPack", "")) + 1;
+        choose("Paquete de iconos", names, current, which -> {
+            prefs.edit().putString("iconPack", which == 0 ? "" : ids.get(which - 1)).apply();
+            resetIcons();
+            if (cache != null) preloadIcons(cache);
+            if (which == 0 && ids.isEmpty()) {
+                Toast.makeText(this, "Instala un paquete de iconos desde Play Store",
+                        Toast.LENGTH_LONG).show();
+            }
+            showSettings();
+        });
     }
 
     private Set<String> hiddenApps() {
@@ -750,7 +858,7 @@ public class MainActivity extends Activity {
         if (app.folder != null) return folderIcon(app.folder);
         Drawable icon = icons.get(app.key());
         if (icon == null) {
-            icon = app.info.loadIcon(getPackageManager());
+            icon = loadIcon(app);
             icons.put(app.key(), icon);
         }
         // Copia propia: cada vista fija sus medidas sin afectar a las demás.
@@ -858,22 +966,21 @@ public class MainActivity extends Activity {
 
     private GradientDrawable glass(int radius, boolean solid) {
         GradientDrawable shape = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                solid ? new int[]{0xE6454A66, 0xE61A1D2B, 0xE62A2E44}
+                solid ? new int[]{0x66A0A0A0, 0x40404040, 0x55808080}
                         : new int[]{0x40FFFFFF, 0x12FFFFFF, 0x24FFFFFF});
         shape.setCornerRadius(dp(radius));
         shape.setStroke(Math.max(1, dp(1)), 0x55FFFFFF);
         return shape;
     }
 
-    // Gota de vidrio: color translúcido, reflejo arriba y borde claro.
-    private Drawable glassIcon(int color) {
-        int rgb = color & 0x00FFFFFF;
+    // Gota de vidrio: translúcida, con reflejo arriba y borde claro.
+    private Drawable glassIcon() {
         GradientDrawable base = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{rgb | 0xCC000000, rgb | 0x40000000, rgb | 0x99000000});
+                new int[]{0x4DFFFFFF, 0x0DFFFFFF, 0x26FFFFFF});
         base.setCornerRadius(dp(17));
         base.setStroke(Math.max(1, dp(1)), 0x80FFFFFF);
         GradientDrawable shine = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x80FFFFFF, 0x00FFFFFF});
+                new int[]{0x59FFFFFF, 0x00FFFFFF});
         shine.setCornerRadius(dp(13));
         LayerDrawable layers = new LayerDrawable(new Drawable[]{base, shine});
         layers.setLayerInset(1, dp(4), dp(2), dp(4), dp(26));
@@ -895,6 +1002,9 @@ public class MainActivity extends Activity {
             glassCount--;
             updateBlur();
         });
+        // Algunos teléfonos (One UI) anclan los diálogos abajo.
+        dialog.getWindow().setGravity(Gravity.CENTER);
+        dialog.getWindow().setDimAmount(0.45f);
         dialog.show();
         updateBlur();
     }
@@ -907,7 +1017,7 @@ public class MainActivity extends Activity {
     }
 
     private AlertDialog.Builder dialogBuilder() {
-        return new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        return new AlertDialog.Builder(this, R.style.AstraDialog);
     }
 
     private void menu(String title, Map<String, Runnable> actions) {
@@ -929,7 +1039,8 @@ public class MainActivity extends Activity {
         for (int i = 0; i < items.length; i++) {
             final int which = i;
             TextView item = text(i == checked ? items[i] + "  ✓" : items[i], 17,
-                    i == checked ? 0xFFB8A6FF : Color.WHITE);
+                    Color.WHITE);
+            if (i == checked) item.setTypeface(font(), Typeface.BOLD);
             item.setPadding(dp(18), dp(13), dp(18), dp(13));
             GradientDrawable mask = new GradientDrawable();
             mask.setColor(Color.WHITE);
@@ -953,7 +1064,6 @@ public class MainActivity extends Activity {
 
         dialog.setContentView(panel);
         dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        dialog.getWindow().setDimAmount(0.4f);
         showGlass(dialog);
         int width = Math.min(getResources().getDisplayMetrics().widthPixels - dp(48), dp(360));
         dialog.getWindow().setLayout(width, -2);
@@ -1638,11 +1748,11 @@ public class MainActivity extends Activity {
             category(list, 3, R.drawable.ic_gesture, "Apps al deslizar hacia los lados");
             category(list, 4, R.drawable.ic_apps, "Estilo, columnas y apps ocultas");
             category(list, 5, R.drawable.ic_palette, "Letra, colores y fondo");
-            card(list, R.drawable.ic_lock, COLORS[6], PAGE_TITLE[6], "Bloquear apps con PIN o huella", () -> {
+            card(list, R.drawable.ic_lock, PAGE_TITLE[6], "Bloquear apps con PIN o huella", () -> {
                 if (hasPin()) authenticate("Seguridad", () -> openPage(6));
                 else openPage(6);
             });
-            card(list, R.drawable.ic_star, COLORS[0], "Créditos", "Astra · DFx & Claude", null);
+            card(list, R.drawable.ic_star, "Créditos", "Astra · DFx & Claude", null);
         } else if (page == 1) {
             option(list, R.drawable.ic_clock, "Mostrar", "clock", CLOCK, 3);
             option(list, R.drawable.ic_position, "Posición", "zone", ZONE, 0);
@@ -1662,6 +1772,7 @@ public class MainActivity extends Activity {
             option(list, R.drawable.ic_number, "Orden", "order", ORDER, 0);
             option(list, R.drawable.ic_columns, "Columnas (cuadrículas)", "columns", COLUMNS, 1);
             option(list, R.drawable.ic_apps, "Tamaño de iconos", "iconSize", ICON_SIZE, 1);
+            row(list, R.drawable.ic_style, "Paquete de iconos", packLabel(), this::chooseIconPack);
             option(list, R.drawable.ic_align, "Alineación", "menuAlign", ALIGN, 0);
             option(list, R.drawable.ic_size, "Tamaño de letra", "menuSize", SIZE, 2);
             row(list, R.drawable.ic_eye, "Apps ocultas", hiddenApps().size() + " ocultas", this::chooseHidden);
@@ -1723,14 +1834,14 @@ public class MainActivity extends Activity {
     }
 
     private void category(LinearLayout list, int page, int icon, String summary) {
-        card(list, icon, COLORS[page], PAGE_TITLE[page], summary, () -> openPage(page));
+        card(list, icon, PAGE_TITLE[page], summary, () -> openPage(page));
     }
 
     private void row(LinearLayout list, int icon, String label, String value, Runnable action) {
-        card(list, icon, COLORS[settingsPage], label, value, action);
+        card(list, icon, label, value, action);
     }
 
-    private void card(LinearLayout list, int icon, int color, String label, String value, Runnable action) {
+    private void card(LinearLayout list, int icon, String label, String value, Runnable action) {
         LinearLayout card = new LinearLayout(this);
         card.setGravity(Gravity.CENTER_VERTICAL);
         card.setPadding(dp(14), dp(14), dp(14), dp(14));
@@ -1739,7 +1850,7 @@ public class MainActivity extends Activity {
         ImageView picture = new ImageView(this);
         picture.setImageResource(icon);
         picture.setPadding(dp(10), dp(10), dp(10), dp(10));
-        picture.setBackground(glassIcon(color));
+        picture.setBackground(glassIcon());
         card.addView(picture, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         LinearLayout texts = column();
