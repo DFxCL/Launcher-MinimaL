@@ -17,6 +17,8 @@ Descarga: https://github.com/DFxCL/Launcher-MinimaL/releases/latest/download/app
 - En la lista, mantén presionada una app para agregarla a una carpeta.
 - En la lista, desliza hacia arriba desde la franja inferior para volver al inicio.
 
+- Mantén presionada una app y arrástrala para ordenar; suéltala sobre una carpeta para guardarla.
+
 ## Nota
 app/astra.jks es la firma de la app y está a la vista en este repositorio.
 Instala solo APK descargados desde las Releases de este repositorio.
