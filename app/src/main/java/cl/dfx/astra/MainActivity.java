@@ -1,6 +1,20 @@
 package cl.dfx.astra;
 
 import android.app.Activity;
+import java.util.function.Consumer;
+import org.json.JSONObject;
+import org.json.JSONException;
+import org.json.JSONArray;
+import android.view.WindowManager;
+import android.view.WindowInsetsController;
+import android.view.WindowInsets;
+import android.view.Window;
+import android.os.Build;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.Paint;
+import android.graphics.Canvas;
+import android.app.Dialog;
 import java.util.concurrent.ConcurrentHashMap;
 import android.view.animation.DecelerateInterpolator;
 import android.os.UserHandle;
@@ -93,10 +107,19 @@ public class MainActivity extends Activity {
     private static final int[] ICON_DP = {42, 52, 62};
     private static final String SWIPE_LEFT = "swipeLeft", SWIPE_RIGHT = "swipeRight";
 
+    private static final String[] BAR = {"Visible", "Oculta"};
     private static final String[] PAGE_TITLE = {"Opciones", "Hora y fecha", "Inicio", "Gestos",
             "Lista de apps", "Apariencia"};
     private static final int[] COLORS = {0xFF5B5F73, 0xFF3D6FE0, 0xFF2E9E6B, 0xFFD9822B,
             0xFF7B5CD6, 0xFFD4527A};
+
+    private static class Folder {
+        String name;
+        final List<String> keys = new ArrayList<>();
+        Folder(String name) {
+            this.name = name;
+        }
+    }
 
     private static class App {
         final String name;
@@ -106,6 +129,7 @@ public class MainActivity extends Activity {
             this.component = component;
         }
         ResolveInfo info;
+        Folder folder; // si no es null, esta entrada es una carpeta
         String key() {
             return component.flattenToString();
         }
@@ -126,6 +150,9 @@ public class MainActivity extends Activity {
     private LauncherApps.Callback packages;
     private int drawn = HOME;
     private int settingsPage;
+    private ScrollView listScroll;
+    private View handle;
+    private Dialog folderDialog;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -134,16 +161,24 @@ public class MainActivity extends Activity {
         gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onDown(MotionEvent event) {
-                atBottom = homeScroll == null || !homeScroll.canScrollVertically(1);
+                ScrollView active = screen == ALL ? listScroll : homeScroll;
+                atBottom = active == null || !active.canScrollVertically(1);
                 atTop = homeScroll == null || !homeScroll.canScrollVertically(-1);
                 return false;
             }
 
             @Override
             public boolean onFling(MotionEvent start, MotionEvent end, float vx, float vy) {
-                if (screen != HOME || start == null) return false;
+                if (start == null || screen == SETTINGS) return false;
                 float dx = end.getX() - start.getX();
                 float dy = end.getY() - start.getY();
+                if (screen == ALL) {
+                    // Desde la franja inferior siempre; desde otro punto, solo al final de la lista.
+                    if ((atBottom || startsOnHandle(start)) && -dy > dp(80) && -dy > Math.abs(dx)) {
+                        gesture = MainActivity.this::showHome;
+                    }
+                    return gesture != null;
+                }
                 if (atBottom && -dy > dp(80) && -dy > Math.abs(dx)) {
                     gesture = MainActivity.this::showAll;
                 } else if (atTop && dy > dp(80) && dy > Math.abs(dx)) {
@@ -171,6 +206,19 @@ public class MainActivity extends Activity {
         getSystemService(LauncherApps.class).registerCallback(packages);
     }
 
+    private boolean startsOnHandle(MotionEvent start) {
+        if (handle == null) return false;
+        int[] position = new int[2];
+        handle.getLocationInWindow(position);
+        return start.getY() >= position[1] - dp(16);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) applyStatusBar();
+    }
+
     @Override
     protected void onDestroy() {
         getSystemService(LauncherApps.class).unregisterCallback(packages);
@@ -193,6 +241,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        if (folderDialog != null) folderDialog.dismiss();
         if (screen == ALL) screen = HOME;
     }
 
@@ -457,10 +506,20 @@ public class MainActivity extends Activity {
         Runnable refresh = () -> {
             String query = plain(search.getText().toString().trim());
             results.clear();
+            Set<String> filed = new HashSet<>();
+            if (query.isEmpty()) {
+                for (Folder folder : folders()) {
+                    App entry = new App(folder.name, null);
+                    entry.folder = folder;
+                    results.add(entry);
+                    filed.addAll(folder.keys);
+                }
+            }
             for (App app : apps) {
-                if (plain(app.name).contains(query)) results.add(app);
+                if (!filed.contains(app.key()) && plain(app.name).contains(query)) results.add(app);
             }
             body.removeAllViews();
+            listScroll = null;
             if (style == PAGES) showPages(body, results);
             else showScroll(body, results, style, query.isEmpty());
         };
@@ -479,6 +538,19 @@ public class MainActivity extends Activity {
         LinearLayout content = column();
         content.addView(search, searchParams);
         content.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        // Franja inferior: deslizar hacia arriba (o tocar) para volver al inicio.
+        FrameLayout strip = new FrameLayout(this);
+        View pill = new View(this);
+        GradientDrawable line = new GradientDrawable();
+        line.setColor((textColor() & 0x00FFFFFF) | 0x66000000);
+        line.setCornerRadius(dp(3));
+        pill.setBackground(line);
+        strip.addView(pill, new FrameLayout.LayoutParams(dp(48), dp(5), Gravity.CENTER));
+        strip.setContentDescription("Volver al inicio");
+        strip.setOnClickListener(v -> showHome());
+        content.addView(strip, new LinearLayout.LayoutParams(-1, dp(44)));
+        handle = strip;
         show(content);
         // Las páginas necesitan saber el alto disponible antes de dibujarse.
         if (style == PAGES) {
@@ -495,7 +567,8 @@ public class MainActivity extends Activity {
         if (style == NAMES || style == ICON_LIST) {
             int gravity = GRAVITY[get("menuAlign", 0)];
             for (App app : apps) {
-                TextView item = text(app.name, APP_SP[get("menuSize", 2)], textColor());
+                String label = app.folder != null && style == NAMES ? app.name + "  ›" : app.name;
+                TextView item = text(label, APP_SP[get("menuSize", 2)], textColor());
                 if (style == ICON_LIST) {
                     Drawable icon = icon(app);
                     int side = dp(ICON_DP[get("iconSize", 1)]);
@@ -520,6 +593,7 @@ public class MainActivity extends Activity {
         }
         ScrollView scroll = new ScrollView(this);
         scroll.addView(list);
+        listScroll = scroll;
         body.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
     }
 
@@ -597,14 +671,19 @@ public class MainActivity extends Activity {
     }
 
     private void bind(View view, App app) {
-        view.setOnClickListener(v -> open(app, v));
+        view.setOnClickListener(v -> {
+            if (app.folder != null) openFolder(app.folder.name);
+            else open(app, v);
+        });
         view.setOnLongClickListener(v -> {
-            appMenu(app);
+            if (app.folder != null) folderMenu(app.folder.name);
+            else appMenu(app);
             return true;
         });
     }
 
     private Drawable icon(App app) {
+        if (app.folder != null) return folderIcon(app.folder);
         Drawable icon = icons.get(app.key());
         if (icon == null) {
             icon = app.info.loadIcon(getPackageManager());
@@ -665,13 +744,230 @@ public class MainActivity extends Activity {
     private void appMenu(App app) {
         new AlertDialog.Builder(this)
                 .setTitle(app.name)
-                .setItems(new String[]{"Ocultar app"}, (dialog, which) -> {
+                .setItems(new String[]{"Agregar a carpeta", "Ocultar app"}, (dialog, which) -> {
+                    if (which == 0) {
+                        chooseFolder(app);
+                        return;
+                    }
                     Set<String> hidden = hiddenApps();
                     hidden.add(app.key());
                     prefs.edit().putStringSet("hidden", hidden).apply();
                     showAll();
                 })
                 .show();
+    }
+
+    // ---------- Carpetas ----------
+
+    private List<Folder> folders() {
+        List<Folder> folders = new ArrayList<>();
+        try {
+            JSONArray saved = new JSONArray(prefs.getString("folders", "[]"));
+            for (int i = 0; i < saved.length(); i++) {
+                JSONObject item = saved.getJSONObject(i);
+                Folder folder = new Folder(item.getString("name"));
+                JSONArray keys = item.getJSONArray("apps");
+                for (int k = 0; k < keys.length(); k++) folder.keys.add(keys.getString(k));
+                folders.add(folder);
+            }
+        } catch (JSONException e) {
+            folders.clear();
+        }
+        return folders;
+    }
+
+    private void saveFolders(List<Folder> folders) {
+        JSONArray saved = new JSONArray();
+        try {
+            for (Folder folder : folders) {
+                saved.put(new JSONObject().put("name", folder.name)
+                        .put("apps", new JSONArray(folder.keys)));
+            }
+        } catch (JSONException e) {
+            return;
+        }
+        prefs.edit().putString("folders", saved.toString()).apply();
+    }
+
+    private Folder find(List<Folder> folders, String name) {
+        for (Folder folder : folders) {
+            if (folder.name.equals(name)) return folder;
+        }
+        return null;
+    }
+
+    // Una app está como máximo en una carpeta. Con name == null queda suelta.
+    private void moveToFolder(App app, String name) {
+        List<Folder> folders = folders();
+        for (Folder folder : folders) folder.keys.remove(app.key());
+        if (name != null) {
+            Folder target = find(folders, name);
+            if (target == null) {
+                target = new Folder(name);
+                folders.add(target);
+            }
+            target.keys.add(app.key());
+        }
+        folders.removeIf(folder -> folder.keys.isEmpty());
+        saveFolders(folders);
+        showAll();
+    }
+
+    private void chooseFolder(App app) {
+        List<Folder> folders = folders();
+        String[] names = new String[folders.size() + 1];
+        names[0] = "+ Nueva carpeta";
+        for (int i = 0; i < folders.size(); i++) names[i + 1] = folders.get(i).name;
+        new AlertDialog.Builder(this)
+                .setTitle("Agregar a carpeta")
+                .setItems(names, (dialog, which) -> {
+                    if (which == 0) askName("Nueva carpeta", "", name -> moveToFolder(app, name));
+                    else moveToFolder(app, names[which]);
+                })
+                .show();
+    }
+
+    private void askName(String title, String current, Consumer<String> done) {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Nombre de la carpeta");
+        input.setText(current);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(input)
+                .setPositiveButton("Guardar", (dialog, which) -> {
+                    String name = input.getText().toString().trim();
+                    if (!name.isEmpty()) done.accept(name);
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    private void folderMenu(String name) {
+        new AlertDialog.Builder(this)
+                .setTitle(name)
+                .setItems(new String[]{"Cambiar nombre", "Eliminar carpeta"}, (dialog, which) -> {
+                    if (which == 1) {
+                        List<Folder> folders = folders();
+                        folders.removeIf(folder -> folder.name.equals(name));
+                        saveFolders(folders);
+                        showAll();
+                        return;
+                    }
+                    askName("Cambiar nombre", name, renamed -> {
+                        List<Folder> folders = folders();
+                        Folder folder = find(folders, name);
+                        if (folder == null || find(folders, renamed) != null) {
+                            Toast.makeText(this, "Ya existe una carpeta con ese nombre",
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        folder.name = renamed;
+                        saveFolders(folders);
+                        showAll();
+                    });
+                })
+                .show();
+    }
+
+    private void openFolder(String name) {
+        Folder folder = find(folders(), name);
+        if (folder == null) return;
+        hideKeyboard();
+        List<App> apps = new ArrayList<>();
+        for (App app : installedApps(false)) {
+            if (folder.keys.contains(app.key())) apps.add(app);
+        }
+        int style = get("style", NAMES);
+        boolean light = get("textColor", 0) == 1;
+
+        LinearLayout panel = column();
+        panel.setPadding(dp(8), dp(20), dp(8), dp(16));
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(light ? 0xFFF2F2F5 : 0xFF1B1E29);
+        shape.setCornerRadius(dp(28));
+        panel.setBackground(shape);
+        TextView title = text(name, 20, textColor());
+        title.setGravity(Gravity.CENTER);
+        panel.addView(title, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout list = column();
+        Dialog dialog = new Dialog(this);
+        if (style == NAMES || style == ICON_LIST) {
+            for (App app : apps) {
+                TextView item = text(app.name, APP_SP[get("menuSize", 2)], textColor());
+                if (style == ICON_LIST) {
+                    Drawable icon = icon(app);
+                    int side = dp(ICON_DP[get("iconSize", 1)]);
+                    icon.setBounds(0, 0, side, side);
+                    item.setCompoundDrawablesRelative(icon, null, null, null);
+                    item.setCompoundDrawablePadding(dp(16));
+                    item.setGravity(Gravity.CENTER_VERTICAL);
+                }
+                folderItem(item, app, name, dialog);
+                list.addView(item, new LinearLayout.LayoutParams(-1, -2));
+            }
+        } else {
+            for (int i = 0; i < apps.size(); i += 3) {
+                LinearLayout row = gridRow(apps, i, 3, style != ICONS);
+                for (int k = 0; k < 3 && i + k < apps.size(); k++) {
+                    folderItem(row.getChildAt(k), apps.get(i + k), name, dialog);
+                }
+                list.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            }
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        panel.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
+
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setContentView(panel);
+        dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        folderDialog = dialog;
+        dialog.show();
+        dialog.getWindow().setLayout(
+                getResources().getDisplayMetrics().widthPixels - dp(32), -2);
+    }
+
+    private void folderItem(View view, App app, String folder, Dialog dialog) {
+        view.setOnClickListener(v -> {
+            open(app, v);
+            dialog.dismiss();
+        });
+        view.setOnLongClickListener(v -> {
+            new AlertDialog.Builder(this)
+                    .setTitle(app.name)
+                    .setItems(new String[]{"Quitar de " + folder}, (menu, which) -> {
+                        dialog.dismiss();
+                        moveToFolder(app, null);
+                    })
+                    .show();
+            return true;
+        });
+    }
+
+    // Icono de carpeta: un cuadro redondeado con las primeras cuatro apps.
+    private Drawable folderIcon(Folder folder) {
+        int side = dp(ICON_DP[get("iconSize", 1)]);
+        Bitmap bitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor((textColor() & 0x00FFFFFF) | 0x33000000);
+        canvas.drawRoundRect(0, 0, side, side, side * 0.3f, side * 0.3f, paint);
+        int small = Math.round(side * 0.34f);
+        int gap = Math.round(side * 0.08f);
+        int start = (side - 2 * small - gap) / 2;
+        int count = 0;
+        for (App app : installedApps(false)) {
+            if (!folder.keys.contains(app.key())) continue;
+            Drawable icon = icon(app);
+            int left = start + (count % 2) * (small + gap);
+            int top = start + (count / 2) * (small + gap);
+            icon.setBounds(left, top, left + small, top + small);
+            icon.draw(canvas);
+            if (++count == 4) break;
+        }
+        return new BitmapDrawable(getResources(), bitmap);
     }
 
     private static String plain(String value) {
@@ -737,6 +1033,7 @@ public class MainActivity extends Activity {
             option(list, R.drawable.ic_color, "Color de letra", "textColor", TEXT_COLOR, 0);
             row(list, R.drawable.ic_image, "Fondo de pantalla",
                     BACKGROUND[get("background", 0)], this::chooseBackground);
+            option(list, R.drawable.ic_eye, "Barra de notificaciones", "hideBar", BAR, 0);
             option(list, R.drawable.ic_color, "Oscurecer fondo de foto", "dim", DIM, 1);
         }
 
@@ -942,7 +1239,10 @@ public class MainActivity extends Activity {
             root.addView(shade, new FrameLayout.LayoutParams(-1, -1));
         }
         content.setFitsSystemWindows(true);
-        root.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        FrameLayout.LayoutParams area = new FrameLayout.LayoutParams(-1, -1);
+        // Sin la barra, se deja espacio para que la cámara no tape el contenido.
+        if (get("hideBar", 0) == 1) area.topMargin = dp(32);
+        root.addView(content, area);
         setContentView(root);
         bars(get("textColor", 0) == 1);
         if (screen != drawn) {
@@ -964,6 +1264,27 @@ public class MainActivity extends Activity {
     private void bars(boolean darkIcons) {
         getWindow().getDecorView().setSystemUiVisibility(darkIcons
                 ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0);
+        applyStatusBar();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyStatusBar() {
+        boolean hide = prefs.getInt("hideBar", 0) == 1;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller == null) return;
+            if (hide) {
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                controller.hide(WindowInsets.Type.statusBars());
+            } else {
+                controller.show(WindowInsets.Type.statusBars());
+            }
+        } else if (hide) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        }
     }
 
     private void hideKeyboard() {
