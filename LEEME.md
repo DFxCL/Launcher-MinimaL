@@ -12,6 +12,8 @@ Descarga: https://github.com/DFxCL/Launcher-MinimaL/releases/latest/download/app
 
 - En las opciones puedes asignar apps a los gestos laterales, elegir de 5 a 10 apps y el estilo de la lista.
 
+- En el inicio, desliza hacia abajo para ver las notificaciones.
+
 ## Nota
 app/astra.jks es la firma de la app y está a la vista en este repositorio.
 Instala solo APK descargados desde las Releases de este repositorio.

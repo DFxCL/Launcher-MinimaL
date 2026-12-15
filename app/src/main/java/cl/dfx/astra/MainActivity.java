@@ -1,9 +1,18 @@
 package cl.dfx.astra;
 
 import android.app.Activity;
+import java.util.concurrent.ConcurrentHashMap;
+import android.view.animation.DecelerateInterpolator;
+import android.os.UserHandle;
+import android.graphics.drawable.RippleDrawable;
+import android.content.pm.PackageManager;
+import android.content.pm.LauncherApps;
+import android.content.res.ColorStateList;
+import android.app.ActivityOptions;
+import android.animation.ObjectAnimator;
+import android.annotation.SuppressLint;
 import java.util.function.IntConsumer;
 import java.util.Map;
-import java.util.HashMap;
 import android.widget.HorizontalScrollView;
 import android.text.TextUtils;
 import android.graphics.drawable.GradientDrawable;
@@ -84,6 +93,11 @@ public class MainActivity extends Activity {
     private static final int[] ICON_DP = {42, 52, 62};
     private static final String SWIPE_LEFT = "swipeLeft", SWIPE_RIGHT = "swipeRight";
 
+    private static final String[] PAGE_TITLE = {"Opciones", "Hora y fecha", "Inicio", "Gestos",
+            "Lista de apps", "Apariencia"};
+    private static final int[] COLORS = {0xFF5B5F73, 0xFF3D6FE0, 0xFF2E9E6B, 0xFFD9822B,
+            0xFF7B5CD6, 0xFFD4527A};
+
     private static class App {
         final String name;
         final ComponentName component;
@@ -106,7 +120,12 @@ public class MainActivity extends Activity {
     private Runnable gesture;
     private ScrollView homeScroll;
     private boolean atBottom;
-    private final Map<String, Drawable> icons = new HashMap<>();
+    private boolean atTop;
+    private final Map<String, Drawable> icons = new ConcurrentHashMap<>();
+    private List<App> cache;
+    private LauncherApps.Callback packages;
+    private int drawn = HOME;
+    private int settingsPage;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -116,6 +135,7 @@ public class MainActivity extends Activity {
             @Override
             public boolean onDown(MotionEvent event) {
                 atBottom = homeScroll == null || !homeScroll.canScrollVertically(1);
+                atTop = homeScroll == null || !homeScroll.canScrollVertically(-1);
                 return false;
             }
 
@@ -126,6 +146,8 @@ public class MainActivity extends Activity {
                 float dy = end.getY() - start.getY();
                 if (atBottom && -dy > dp(80) && -dy > Math.abs(dx)) {
                     gesture = MainActivity.this::showAll;
+                } else if (atTop && dy > dp(80) && dy > Math.abs(dx)) {
+                    gesture = MainActivity.this::openNotifications;
                 } else if (Math.abs(dx) > dp(80) && Math.abs(dx) > 1.5f * Math.abs(dy)) {
                     String key = dx < 0 ? SWIPE_LEFT : SWIPE_RIGHT;
                     gesture = () -> swipe(key);
@@ -133,6 +155,32 @@ public class MainActivity extends Activity {
                 return gesture != null;
             }
         });
+        // La lista de apps se guarda en memoria y solo se vuelve a leer si algo cambia.
+        packages = new LauncherApps.Callback() {
+            @Override
+            public void onPackageAdded(String name, UserHandle user) { reloadApps(); }
+            @Override
+            public void onPackageRemoved(String name, UserHandle user) { reloadApps(); }
+            @Override
+            public void onPackageChanged(String name, UserHandle user) { reloadApps(); }
+            @Override
+            public void onPackagesAvailable(String[] names, UserHandle user, boolean replacing) { reloadApps(); }
+            @Override
+            public void onPackagesUnavailable(String[] names, UserHandle user, boolean replacing) { reloadApps(); }
+        };
+        getSystemService(LauncherApps.class).registerCallback(packages);
+    }
+
+    @Override
+    protected void onDestroy() {
+        getSystemService(LauncherApps.class).unregisterCallback(packages);
+        super.onDestroy();
+    }
+
+    private void reloadApps() {
+        cache = null;
+        icons.clear();
+        if (screen == HOME) showHome();
     }
 
     @Override
@@ -157,8 +205,9 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (screen != HOME) {
-            settingsScroll = 0;
+        if (screen == SETTINGS && settingsPage != 0) {
+            openPage(0);
+        } else if (screen != HOME) {
             showHome();
         }
     }
@@ -182,7 +231,8 @@ public class MainActivity extends Activity {
         String saved = prefs.getString(key, "");
         for (App app : installedApps(true)) {
             if (app.key().equals(saved)) {
-                open(app);
+                int enter = key.equals(SWIPE_LEFT) ? R.anim.from_right : R.anim.from_left;
+                open(app, ActivityOptions.makeCustomAnimation(this, enter, R.anim.stay).toBundle());
                 return;
             }
         }
@@ -192,19 +242,37 @@ public class MainActivity extends Activity {
     // ---------- Apps ----------
 
     private List<App> installedApps(boolean includeHidden) {
-        Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        Set<String> hidden = hiddenApps();
-        List<App> apps = new ArrayList<>();
-        for (ResolveInfo info : getPackageManager().queryIntentActivities(query, 0)) {
-            if (info.activityInfo.packageName.equals(getPackageName())) continue;
-            App app = new App(info.loadLabel(getPackageManager()).toString(),
-                    new ComponentName(info.activityInfo.packageName, info.activityInfo.name));
-            app.info = info;
-            if (includeHidden || !hidden.contains(app.key())) apps.add(app);
+        if (cache == null) {
+            Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            List<App> apps = new ArrayList<>();
+            for (ResolveInfo info : getPackageManager().queryIntentActivities(query, 0)) {
+                if (info.activityInfo.packageName.equals(getPackageName())) continue;
+                App app = new App(info.loadLabel(getPackageManager()).toString(),
+                        new ComponentName(info.activityInfo.packageName, info.activityInfo.name));
+                app.info = info;
+                apps.add(app);
+            }
+            Collator collator = Collator.getInstance();
+            apps.sort((a, b) -> collator.compare(a.name, b.name));
+            cache = apps;
+            preloadIcons(apps);
         }
-        Collator collator = Collator.getInstance();
-        apps.sort((a, b) -> collator.compare(a.name, b.name));
-        return apps;
+        Set<String> hidden = hiddenApps();
+        List<App> result = new ArrayList<>();
+        for (App app : cache) {
+            if (includeHidden || !hidden.contains(app.key())) result.add(app);
+        }
+        return result;
+    }
+
+    // Carga los iconos en segundo plano para que la lista abra sin tirones.
+    private void preloadIcons(List<App> apps) {
+        PackageManager manager = getPackageManager();
+        new Thread(() -> {
+            for (App app : apps) {
+                if (!icons.containsKey(app.key())) icons.put(app.key(), app.info.loadIcon(manager));
+            }
+        }).start();
     }
 
     private Set<String> hiddenApps() {
@@ -212,14 +280,36 @@ public class MainActivity extends Activity {
     }
 
     private void open(App app) {
+        open(app, (Bundle) null);
+    }
+
+    // La app crece desde el punto que se tocó.
+    private void open(App app, View from) {
+        open(app, ActivityOptions.makeScaleUpAnimation(from, 0, 0,
+                from.getWidth(), from.getHeight()).toBundle());
+    }
+
+    private void open(App app, Bundle animation) {
         Intent intent = new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(app.component)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         try {
-            startActivity(intent);
+            startActivity(intent, animation);
         } catch (RuntimeException e) {
             Toast.makeText(this, "No se pudo abrir " + app.name, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @SuppressLint("WrongConstant")
+    private void openNotifications() {
+        try {
+            Object statusBar = getSystemService("statusbar");
+            Class.forName("android.app.StatusBarManager")
+                    .getMethod("expandNotificationsPanel").invoke(statusBar);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Toast.makeText(this, "Este teléfono no permite abrir las notificaciones así",
+                    Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -248,7 +338,7 @@ public class MainActivity extends Activity {
             item.setPadding(dp(32), space, dp(32), space);
             item.setOnClickListener(v -> {
                 if (app == null) pick(slot);
-                else open(app);
+                else open(app, v);
             });
             item.setOnLongClickListener(v -> {
                 pick(slot);
@@ -507,7 +597,7 @@ public class MainActivity extends Activity {
     }
 
     private void bind(View view, App app) {
-        view.setOnClickListener(v -> open(app));
+        view.setOnClickListener(v -> open(app, v));
         view.setOnLongClickListener(v -> {
             appMenu(app);
             return true;
@@ -537,6 +627,7 @@ public class MainActivity extends Activity {
         IntConsumer onPage;
         private int page;
         private float downX;
+        private ObjectAnimator glide;
 
         Pager(Context context) {
             super(context);
@@ -549,7 +640,10 @@ public class MainActivity extends Activity {
 
         @Override
         public boolean dispatchTouchEvent(MotionEvent event) {
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) downX = event.getRawX();
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                downX = event.getRawX();
+                if (glide != null) glide.cancel();
+            }
             boolean handled = super.dispatchTouchEvent(event);
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -557,7 +651,11 @@ public class MainActivity extends Activity {
                 int count = ((LinearLayout) getChildAt(0)).getChildCount();
                 if (moved < -dp(40)) page = Math.min(count - 1, page + 1);
                 else if (moved > dp(40)) page = Math.max(0, page - 1);
-                post(() -> smoothScrollTo(page * getWidth(), 0));
+                post(() -> {
+                    glide = ObjectAnimator.ofInt(this, "scrollX", page * getWidth());
+                    glide.setInterpolator(new DecelerateInterpolator(2f));
+                    glide.setDuration(320).start();
+                });
                 onPage.accept(page);
             }
             return handled;
@@ -584,11 +682,17 @@ public class MainActivity extends Activity {
     // ---------- Opciones ----------
 
     private boolean openSettings() {
-        screen = SETTINGS;
+        openPage(0);
+        return true;
+    }
+
+    private void openPage(int page) {
+        settingsPage = page;
         settingsScroll = 0;
         settingsView = null;
+        screen = SETTINGS;
+        drawn = HOME; // fuerza la animación
         showSettings();
-        return true;
     }
 
     private void showSettings() {
@@ -596,68 +700,128 @@ public class MainActivity extends Activity {
         screen = SETTINGS;
         hideKeyboard();
         LinearLayout list = column();
-        list.setPadding(0, dp(16), 0, dp(32));
+        list.setPadding(dp(16), dp(12), dp(16), dp(32));
+        int page = settingsPage;
+        title(list, page);
 
-        header(list, "Hora y fecha");
-        option(list, "Mostrar", "clock", CLOCK, 3);
-        option(list, "Posición", "zone", ZONE, 0);
-        option(list, "Tamaño de la hora", "timeSize", SIZE, 2);
-        option(list, "Tamaño de la fecha", "dateSize", SIZE, 2);
-
-        header(list, "Inicio");
-        option(list, "Cantidad de apps", "slots", SLOT_COUNT, 0);
-        option(list, "Alineación", "homeAlign", ALIGN, 0);
-        option(list, "Tamaño de letra", "homeSize", SIZE, 3);
-
-        header(list, "Gestos en el inicio");
-        row(list, "Deslizar desde la derecha al centro", appName(SWIPE_LEFT),
-                () -> pickInto(SWIPE_LEFT, this::showSettings));
-        row(list, "Deslizar desde la izquierda al centro", appName(SWIPE_RIGHT),
-                () -> pickInto(SWIPE_RIGHT, this::showSettings));
-
-        header(list, "Lista de apps");
-        option(list, "Estilo", "style", STYLE, NAMES);
-        option(list, "Columnas (cuadrículas)", "columns", COLUMNS, 1);
-        option(list, "Tamaño de iconos", "iconSize", ICON_SIZE, 1);
-        option(list, "Alineación", "menuAlign", ALIGN, 0);
-        option(list, "Tamaño de letra", "menuSize", SIZE, 2);
-        row(list, "Apps ocultas", hiddenApps().size() + " ocultas", this::chooseHidden);
-
-        header(list, "Apariencia");
-        option(list, "Tipo de letra", "font", FONT, 0);
-        option(list, "Color de letra", "textColor", TEXT_COLOR, 0);
-        row(list, "Fondo de pantalla", BACKGROUND[get("background", 0)], this::chooseBackground);
-        option(list, "Oscurecer fondo de foto", "dim", DIM, 1);
-
-        header(list, "Créditos");
-        TextView credits = text("Astra\nDFx & Claude", 18, Color.WHITE);
-        list.addView(credits);
+        if (page == 0) {
+            category(list, 1, R.drawable.ic_clock, "Qué mostrar, dónde y en qué tamaño");
+            category(list, 2, R.drawable.ic_home, "Cantidad de apps, alineación y letra");
+            category(list, 3, R.drawable.ic_gesture, "Apps al deslizar hacia los lados");
+            category(list, 4, R.drawable.ic_apps, "Estilo, columnas y apps ocultas");
+            category(list, 5, R.drawable.ic_palette, "Letra, colores y fondo");
+            card(list, R.drawable.ic_star, COLORS[0], "Créditos", "Astra · DFx & Claude", null);
+        } else if (page == 1) {
+            option(list, R.drawable.ic_clock, "Mostrar", "clock", CLOCK, 3);
+            option(list, R.drawable.ic_position, "Posición", "zone", ZONE, 0);
+            option(list, R.drawable.ic_size, "Tamaño de la hora", "timeSize", SIZE, 2);
+            option(list, R.drawable.ic_calendar, "Tamaño de la fecha", "dateSize", SIZE, 2);
+        } else if (page == 2) {
+            option(list, R.drawable.ic_number, "Cantidad de apps", "slots", SLOT_COUNT, 0);
+            option(list, R.drawable.ic_align, "Alineación", "homeAlign", ALIGN, 0);
+            option(list, R.drawable.ic_size, "Tamaño de letra", "homeSize", SIZE, 3);
+        } else if (page == 3) {
+            row(list, R.drawable.ic_gesture, "Deslizar desde la derecha al centro",
+                    appName(SWIPE_LEFT), () -> pickInto(SWIPE_LEFT, this::showSettings));
+            row(list, R.drawable.ic_gesture, "Deslizar desde la izquierda al centro",
+                    appName(SWIPE_RIGHT), () -> pickInto(SWIPE_RIGHT, this::showSettings));
+        } else if (page == 4) {
+            option(list, R.drawable.ic_style, "Estilo", "style", STYLE, NAMES);
+            option(list, R.drawable.ic_columns, "Columnas (cuadrículas)", "columns", COLUMNS, 1);
+            option(list, R.drawable.ic_apps, "Tamaño de iconos", "iconSize", ICON_SIZE, 1);
+            option(list, R.drawable.ic_align, "Alineación", "menuAlign", ALIGN, 0);
+            option(list, R.drawable.ic_size, "Tamaño de letra", "menuSize", SIZE, 2);
+            row(list, R.drawable.ic_eye, "Apps ocultas", hiddenApps().size() + " ocultas", this::chooseHidden);
+        } else {
+            option(list, R.drawable.ic_font, "Tipo de letra", "font", FONT, 0);
+            option(list, R.drawable.ic_color, "Color de letra", "textColor", TEXT_COLOR, 0);
+            row(list, R.drawable.ic_image, "Fondo de pantalla",
+                    BACKGROUND[get("background", 0)], this::chooseBackground);
+            option(list, R.drawable.ic_color, "Oscurecer fondo de foto", "dim", DIM, 1);
+        }
 
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.BLACK);
+        scroll.setBackgroundColor(0xFF07080D);
         scroll.setFitsSystemWindows(true);
         scroll.addView(list);
         settingsView = scroll;
         setContentView(scroll);
         bars(false);
+        if (drawn != SETTINGS) {
+            animate(list, dp(48), 0);
+            drawn = SETTINGS;
+        }
         final int y = settingsScroll;
         scroll.post(() -> scroll.scrollTo(0, y));
     }
 
-    private void header(LinearLayout list, String title) {
-        TextView view = text(title.toUpperCase(Locale.getDefault()), 13, Color.GRAY);
-        view.setPadding(dp(32), dp(28), dp(32), dp(4));
-        list.addView(view);
+    private void title(LinearLayout list, int page) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView back = new ImageView(this);
+        back.setImageResource(R.drawable.ic_back);
+        back.setContentDescription("Volver");
+        back.setPadding(dp(12), dp(12), dp(12), dp(12));
+        back.setOnClickListener(v -> onBackPressed());
+        bar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        TextView name = text(PAGE_TITLE[page], 24, Color.WHITE);
+        name.setPadding(dp(8), 0, 0, 0);
+        bar.addView(name);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(12);
+        list.addView(bar, params);
     }
 
-    private void row(LinearLayout list, String label, String value, Runnable action) {
-        TextView view = text(label + "\n" + value, 18, Color.WHITE);
-        view.setOnClickListener(v -> action.run());
-        list.addView(view, new LinearLayout.LayoutParams(-1, -2));
+    private void category(LinearLayout list, int page, int icon, String summary) {
+        card(list, icon, COLORS[page], PAGE_TITLE[page], summary, () -> openPage(page));
     }
 
-    private void option(LinearLayout list, String label, String key, String[] values, int fallback) {
-        row(list, label, values[get(key, fallback)], () -> new AlertDialog.Builder(this)
+    private void row(LinearLayout list, int icon, String label, String value, Runnable action) {
+        card(list, icon, COLORS[settingsPage], label, value, action);
+    }
+
+    private void card(LinearLayout list, int icon, int color, String label, String value, Runnable action) {
+        LinearLayout card = new LinearLayout(this);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(0xFF171A24);
+        shape.setCornerRadius(dp(20));
+        card.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), shape, null));
+
+        ImageView picture = new ImageView(this);
+        picture.setImageResource(icon);
+        picture.setPadding(dp(10), dp(10), dp(10), dp(10));
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(color);
+        picture.setBackground(circle);
+        card.addView(picture, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        LinearLayout texts = column();
+        texts.setPadding(dp(14), 0, dp(8), 0);
+        TextView name = text(label, 17, Color.WHITE);
+        name.setPadding(0, 0, 0, 0);
+        TextView detail = text(value, 13, 0xFF9AA0B4);
+        detail.setPadding(0, dp(2), 0, 0);
+        texts.addView(name);
+        texts.addView(detail);
+        card.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
+
+        if (action != null) {
+            ImageView chevron = new ImageView(this);
+            chevron.setImageResource(R.drawable.ic_chevron);
+            chevron.setAlpha(0.5f);
+            card.addView(chevron, new LinearLayout.LayoutParams(dp(20), dp(20)));
+            card.setOnClickListener(v -> action.run());
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(10);
+        list.addView(card, params);
+    }
+
+    private void option(LinearLayout list, int icon, String label, String key, String[] values, int fallback) {
+        row(list, icon, label, values[get(key, fallback)], () -> new AlertDialog.Builder(this)
                 .setTitle(label)
                 .setSingleChoiceItems(values, get(key, fallback), (dialog, which) -> {
                     prefs.edit().putInt(key, which).apply();
@@ -781,6 +945,19 @@ public class MainActivity extends Activity {
         root.addView(content, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
         bars(get("textColor", 0) == 1);
+        if (screen != drawn) {
+            // La lista sube desde abajo; al volver, el inicio baja suavemente.
+            animate(content, 0, screen == ALL ? dp(96) : -dp(32));
+            drawn = screen;
+        }
+    }
+
+    private void animate(View view, int x, int y) {
+        view.setAlpha(0f);
+        view.setTranslationX(x);
+        view.setTranslationY(y);
+        view.animate().alpha(1f).translationX(0).translationY(0)
+                .setDuration(280).setInterpolator(new DecelerateInterpolator(2f)).withLayer();
     }
 
     @SuppressWarnings("deprecation")
