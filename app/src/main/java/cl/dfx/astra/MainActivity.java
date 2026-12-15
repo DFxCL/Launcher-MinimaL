@@ -1,6 +1,7 @@
 package cl.dfx.astra;
 
 import android.app.Activity;
+import android.app.Dialog;
 import java.util.LinkedHashMap;
 import android.provider.Settings;
 import android.graphics.drawable.InsetDrawable;
